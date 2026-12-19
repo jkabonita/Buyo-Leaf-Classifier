@@ -219,8 +219,36 @@ Robotic Arm Commands:
 Carousel Stepper Motor Commands:
 
 /command with action: "rotate", params: {"class": "A"}
-- Rotates stepper motor to position for specified class
-- Class positions: A, B, C, D, E (evenly spaced around carousel)
+- Rotates Arm 1 to the saved position for the specified class.
+- Class positions A, B, C, D, and E come from calibration records.
+
+/command with action: "rotate_bin", params: {"bin": "C", "arm": 4}
+- Rotates the carousel so the selected bin is aligned with the selected arm.
+- Requires the saved Arm x Bin calibration and reports the current step position.
+
+/command with action: "stepper_jog", params: {"steps": 100}
+- Fine jogs the carousel clockwise; use a negative value for counter-clockwise.
+
+/command with action: "stepper_calibrate", params: {"bin": "C", "arm": 4}
+- Saves the current physical step position for that exact Arm x Bin pair.
+
+/command with action: "stepper_return_bin", params: {"bin": "B", "arm": 4}
+- Returns Arm 4 to its saved Class B position exactly. The same command works for A, B, C, D, or E; no class-pair buttons are needed.
+- The controller compares clockwise and counter-clockwise distances and chooses the shorter route.
+- This command requires a saved Arm 4 x Class B calibration; it never substitutes an estimated fallback.
+
+/command with action: "stepper_return_class_a", params: {"arm": 4}
+- Compatibility alias for returning Arm 4 to its saved Class A position.
+
+/command with action: "stepper_home", params: {"arm": 1, "bin": "A"}
+- Records the current position as the selected home reference. Use the laptop client's Go to Saved Position control with the selected class when you want to return to any recorded position.
+
+/command with action: "auto_sort_assignments", params: {"assignments": [{"arm": 1, "bin": "A"}, {"arm": 2, "bin": "C"}]}
+- Executes each bin assignment in order, rotating the carousel before each drop operation.
+
+Stepper telemetry and calibration are also available at /stepper/status and /stepper/calibration.
+The server stores calibration in raspberry_pi_server/calibration.json and runs in simulation mode
+when Raspberry Pi GPIO is unavailable.
 
 Camera Servo Commands:
 

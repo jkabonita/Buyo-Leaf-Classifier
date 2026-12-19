@@ -171,6 +171,9 @@ python laptop_client/laptop_client_gui.py
 - **Single Image Classification**: Upload and analyze individual images
 - **Batch Processing**: Classify multiple images with detailed reports
 - **Remote Control**: Connect to Raspberry Pi for hardware operation
+- **Carousel Calibration**: Select an arm and any class A-E, jog to exact alignment, click Save Here, and inspect the Arm x Bin calibration table
+- **Exact Return**: Send any selected arm to any recorded Class A, B, C, D, or E position; the stepper chooses the shorter clockwise or counter-clockwise path
+- **Bin Assignment Runs**: Queue multiple Arm x Bin assignments and execute them in order from the laptop
 
 **Connect to Raspberry Pi:**
 1. Enter Pi IP address (or use "Find Pi" auto-discovery)

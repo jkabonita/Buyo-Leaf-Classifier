@@ -21,6 +21,12 @@ import numpy as np
 from PIL import Image, ImageTk
 import io
 import queue
+import os
+
+try:
+    from .stepper_controller import StepperController
+except ImportError:
+    from stepper_controller import StepperController
 
 # Try to import picamera2 for Pi Camera Module support
 try:
@@ -63,11 +69,20 @@ camera = None
 camera_lock = threading.Lock()
 command_queue = queue.Queue()
 kit = None
+stepper = StepperController()
+
+
+def _normalise_bin(value):
+    """Accept both A and legacy values such as CLASS A."""
+    text = str(value or '').strip().upper().replace('CLASS ', '')
+    if text not in StepperController.BIN_NAMES:
+        raise ValueError(f"Invalid bin class: {value}")
+    return text
 
 def detect_available_cameras():
     """Detect which cameras are available"""
     available = []
-    
+
     # Check for Picamera2 (libcamera) - Pi Camera Module
     if PICAMERA2_AVAILABLE:
         try:
@@ -289,8 +304,42 @@ def status():
     return jsonify({
         'status': 'running',
         'camera': 'active' if camera else 'inactive',
-        'arm': 'available' if ARM_AVAILABLE else 'unavailable'
+        'arm': 'available' if ARM_AVAILABLE else 'unavailable',
+        'stepper': stepper.status()
     })
+
+
+@app.route('/stepper/status', methods=['GET'])
+def stepper_status():
+    """Return live carousel position and calibration data."""
+    return jsonify(stepper.status())
+
+
+@app.route('/stepper/calibration', methods=['GET', 'POST'])
+def stepper_calibration():
+    """Read or update the selected arm/bin calibration."""
+    if request.method == 'GET':
+        return jsonify(stepper.status())
+    try:
+        data = request.get_json(silent=True) or {}
+        action = data.get('action', 'save_current')
+        if action == 'save_current':
+            result = stepper.calibrate_current(data.get('bin', 'A'), data.get('arm', 1))
+        elif action == 'jog':
+            result = stepper.jog(data.get('steps', 0))
+        elif action == 'home':
+            result = stepper.set_home(data.get('arm', 1), data.get('bin', 'A'))
+        elif action == 'return_bin':
+            result = stepper.return_to_bin(data.get('bin', data.get('class', 'A')), data.get('arm', 1))
+        elif action in ('return_class_a', 'return_to_class_a'):
+            result = stepper.return_to_class_a(data.get('arm', 1))
+        elif action == 'stop':
+            result = stepper.stop()
+        else:
+            raise ValueError(f"Unknown calibration action: {action}")
+        return jsonify({'status': 'success', 'result': result, 'stepper': stepper.status()})
+    except Exception as exc:
+        return jsonify({'status': 'error', 'message': str(exc), 'stepper': stepper.status()}), 400
 
 @app.route('/peripherals', methods=['GET'])
 def peripherals():
@@ -305,9 +354,15 @@ def peripherals():
         }
         
         # Stepper motor detection (GPIO pins)
+        stepper_data = stepper.status()
         stepper_status = {
-            'status': 'Ready' if ARM_AVAILABLE else 'Not available',
-            'pins': 'DIR=27, STEP=17, EN=22' if ARM_AVAILABLE else 'N/A'
+            'status': 'Ready' if stepper_data['hardware_available'] else 'Simulation',
+            'mode': stepper_data['mode'],
+            'pins': 'DIR=27, STEP=17, EN=22',
+            'current_step': stepper_data['current_step'],
+            'current_bin': stepper_data['current_bin'],
+            'current_arm': stepper_data['current_arm'],
+            'calibrated_positions': stepper_data['calibrated_positions']
         }
         
         # MG996R Camera Servo detection
@@ -374,7 +429,7 @@ def command():
         # Execute arm action (uploads are handled locally on laptop)
         result = execute_arm_action(action, params)
         
-        return jsonify({'status': 'success', 'result': result})
+        return jsonify({'status': 'success', 'result': result, 'stepper': stepper.status()})
     except Exception as e:
         return jsonify({'status': 'error', 'message': str(e)}), 400
 
@@ -415,8 +470,64 @@ def execute_arm_action(action, params=None):
     
     arm_num = params.get('arm', CURRENT_ARM)
     buyo_class = params.get('class', 'UNKNOWN')
-    
-    # Simulation mode if no hardware
+
+    # Every bin assignment moves the carousel before the arm releases the leaf.
+    # The move is performed in simulation too, which keeps laptop workflows
+    # deterministic when hardware is disconnected.
+    if action in ('drop', 'drop_to_bin') and params.get('class'):
+        try:
+              stepper.return_to_bin(_normalise_bin(params.get('class')), arm_num)
+        except Exception as exc:
+            return f"✗ Stepper error before drop: {exc}"
+
+    # Carousel actions are available in both hardware and simulation mode.
+    if action in ('rotate', 'rotate_bin', 'rotate_arm', 'sort_assignment',
+                    'auto_sort_assignments', 'stepper_return_bin', 'stepper_jog', 'stepper_calibrate',
+                    'stepper_home', 'stepper_return_class_a', 'return_class_a',
+                    'return_to_class_a', 'stepper_stop'):
+        try:
+            if action == 'rotate':
+                target_bin = _normalise_bin(params.get('class', 'A'))
+                result = stepper.return_to_bin(target_bin, 1)
+            elif action == 'stepper_return_bin':
+                target_bin = _normalise_bin(params.get('class', params.get('bin', 'A')))
+                result = stepper.return_to_bin(target_bin, params.get('arm', 1))
+            elif action in ('rotate_bin', 'rotate_arm'):
+                target_bin = _normalise_bin(params.get('class', params.get('bin', 'A')))
+                result = stepper.return_to_bin(target_bin, params.get('arm', 1))
+            elif action == 'sort_assignment':
+                target_bin = _normalise_bin(params.get('class', params.get('bin', 'A')))
+                target_arm = params.get('arm', 1)
+                result = stepper.return_to_bin(target_bin, target_arm)
+            elif action == 'auto_sort_assignments':
+                assignments = params.get('assignments', [])
+                if not isinstance(assignments, list) or not assignments:
+                    raise ValueError('assignments must be a non-empty list')
+                completed = []
+                for assignment in assignments:
+                    target_bin = _normalise_bin(assignment.get('class', assignment.get('bin', 'A')))
+                    target_arm = assignment.get('arm', 1)
+                    move_result = stepper.return_to_bin(target_bin, target_arm)
+                    completed.append(move_result)
+                    if move_result.get('stopped'):
+                        break
+                result = {'assignments': completed, 'count': len(completed)}
+            elif action == 'stepper_jog':
+                result = stepper.jog(params.get('steps', 0))
+            elif action == 'stepper_calibrate':
+                result = stepper.calibrate_current(params.get('bin', 'A'), params.get('arm', 1))
+            elif action == 'stepper_home':
+                result = stepper.set_home(params.get('arm', 1), params.get('bin', 'A'))
+            elif action in ('stepper_return_class_a', 'return_class_a', 'return_to_class_a'):
+                result = stepper.return_to_class_a(params.get('arm', 1))
+            else:
+                result = stepper.stop()
+            return f"✓ Stepper {result}"
+        except Exception as exc:
+            return f"✗ Stepper error: {exc}"
+
+    # Servo actions continue to work in simulation mode when the Pi hardware
+    # libraries are not installed.
     if not ARM_AVAILABLE or kit is None:
         return f"[SIMULATION] {action.upper()} - Arm #{arm_num} → {buyo_class}"
     
@@ -448,21 +559,6 @@ def execute_arm_action(action, params=None):
                 time.sleep(0.3)
                 kit.servo[channel].angle = ARM_HOME_ANGLE
                 return f"✓ Arm #{arm_num} test complete"
-        
-        elif action == 'rotate':
-            # Stepper motor - rotate carousel to class position
-            target_class = params.get('class', 'A')
-            # NOTE: This requires stepper motor control code from gui.py
-            # Import execute_rotate function or implement stepper control here
-            try:
-                # Placeholder - integrate with your stepper control code
-                import sys
-                sys.path.insert(0, '/home/pi/buyo')  # Adjust path as needed
-                from gui import execute_rotate
-                execute_rotate(target_class)
-                return f"✓ Carousel rotated to Class {target_class}"
-            except Exception as e:
-                return f"⚠ Stepper control not available: {str(e)}"
         
         elif action == 'camera':
             # MG996R servo - move camera to arm position (180° standard mode)
@@ -877,8 +973,10 @@ class PiServerGUI:
         if self.server_running:
             self.log("Shutting down server before closing...")
             self.stop_server()
+            stepper.close()
             self.root.after(500, self.root.destroy)  # Give time to cleanup
         else:
+            stepper.close()
             self.root.destroy()
 
 # ============================================================================

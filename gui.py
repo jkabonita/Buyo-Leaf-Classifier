@@ -1400,11 +1400,21 @@ class CarouselApp(tk.Tk):
             # This uses shortest-path CW or CCW rotation from current pos.
             # ----------------------------------------------------------
             target = get_disk_target_steps(leaf_class, arm_num)
+            if target is None:
+                # Keep automatic sorting usable on a fresh installation while
+                # the calibration table is being populated.  Manual moves
+                # still require an explicit calibration entry.
+                offset = ARM_STEPPER_OFFSETS.get(arm_num, 0)
+                target = (BIN_STATIONS[leaf_class] + offset) % CAROUSEL_FULL_STEPS
+                target_label = f"estimated {target} steps"
+            else:
+                offset = ARM_STEPPER_OFFSETS.get(arm_num, 0)
+                target_label = f"calibrated {target} steps"
 
             self.lbl_status.config(
                 text=(
                     f"Status: 🤖 [{arm_num}/9] Disk → Class {leaf_class} at Arm #{arm_num}  "
-                    f"[{BIN_STATIONS[leaf_class]} + {(arm_num-1)*STEPS_PER_ARM} = {target} steps]"
+                    f"[{target_label}]"
                 )
             )
 

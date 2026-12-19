@@ -41,6 +41,8 @@ DEFAULT_PORT = 5000
 VIDEO_WIDTH = 640
 VIDEO_HEIGHT = 480
 COMMAND_COOLDOWN = 2.0  # seconds between commands
+BIN_CLASSES = ('A', 'B', 'C', 'D', 'E')
+ARM_NUMBERS = tuple(range(1, 10))
 
 # Network discovery settings
 SAVED_IP_FILE = "last_pi_ip.txt"
@@ -937,7 +939,8 @@ class LaptopClientGUI:
     def __init__(self, root):
         self.root = root
         self.root.title("Buyo Classifier - Laptop Client")
-        self.root.geometry("1200x800")
+        self.root.geometry("1400x1000")
+        self.root.minsize(1180, 820)
         self.root.configure(bg='#2b2b2b')
         
         # Connection state
@@ -963,12 +966,19 @@ class LaptopClientGUI:
         self.current_frame = None
         self.frame_lock = threading.Lock()
         self.last_detection = None  # Store last detection result
+
+        # Carousel calibration and assignment workflow
+        self.stepper_status = {}
+        self.calibration_poll_id = None
+        self.sort_assignments = []
+        self.sort_running = False
         
         self.setup_ui()
         self.start_command_processor()
         
         # Auto-start local camera if Pi not connected
         self.root.after(1000, self.check_and_start_local_camera)
+        self.root.after(1500, self.poll_stepper_status)
         
     def setup_ui(self):
         """Setup GUI layout"""
@@ -1160,11 +1170,11 @@ class LaptopClientGUI:
         
         # Stepper Motor Controls
         stepper_buttons = [
-            ("⚙️ Rotate to Class A", lambda: self.send_command('rotate', {'class': 'A'}), 11, 0, 1),
-            ("⚙️ Rotate to Class B", lambda: self.send_command('rotate', {'class': 'B'}), 11, 1, 1),
-            ("⚙️ Rotate to Class C", lambda: self.send_command('rotate', {'class': 'C'}), 12, 0, 1),
-            ("⚙️ Rotate to Class D", lambda: self.send_command('rotate', {'class': 'D'}), 12, 1, 1),
-            ("⚙️ Rotate to Class E", lambda: self.send_command('rotate', {'class': 'E'}), 13, 0, 2),
+              ("⚙️ Rotate Arm 1 to Class A", lambda: self.send_command('rotate', {'class': 'A'}), 11, 0, 1),
+              ("⚙️ Rotate Arm 1 to Class B", lambda: self.send_command('rotate', {'class': 'B'}), 11, 1, 1),
+              ("⚙️ Rotate Arm 1 to Class C", lambda: self.send_command('rotate', {'class': 'C'}), 12, 0, 1),
+              ("⚙️ Rotate Arm 1 to Class D", lambda: self.send_command('rotate', {'class': 'D'}), 12, 1, 1),
+              ("⚙️ Rotate Arm 1 to Class E", lambda: self.send_command('rotate', {'class': 'E'}), 13, 0, 2),
         ]
         
         for text, cmd, row, col, span in stepper_buttons:
@@ -1204,6 +1214,8 @@ class LaptopClientGUI:
         self.cooldown_label = tk.Label(control_frame, text="",
                                       font=('Arial', 8), bg='#1e1e1e', fg='#888888')
         self.cooldown_label.pack(pady=5)
+
+        self.build_stepper_launcher(right_panel)
         
         # Activity Log
         log_frame = tk.LabelFrame(right_panel, text="Activity Log",
@@ -1235,6 +1247,236 @@ class LaptopClientGUI:
                                  font=('Arial', 9), bg='#1e1e1e', fg='#888888')
         self.fps_label.pack(side=tk.RIGHT, padx=10, pady=2)
     
+    def build_stepper_launcher(self, parent):
+        """Keep the main dashboard compact and open detailed controls on demand."""
+        launcher = tk.LabelFrame(parent, text="Carousel Stepper / Calibration",
+                                 font=('Arial', 10, 'bold'), bg='#1e1e1e', fg='#ffffff')
+        launcher.pack(fill=tk.X, pady=5)
+        self.stepper_summary_var = tk.StringVar(value="Stepper: connect to view telemetry")
+        tk.Label(launcher, textvariable=self.stepper_summary_var, anchor='w',
+                 bg='#1e1e1e', fg='#4caf50').pack(fill=tk.X, padx=8, pady=(6, 2))
+        tk.Button(launcher, text="Open Calibration & Assignments",
+                  command=self.show_stepper_dialog, bg='#9c27b0', fg='white',
+                  font=('Arial', 9, 'bold'), pady=6).pack(fill=tk.X, padx=8, pady=(2, 7))
+
+    def show_stepper_dialog(self):
+        """Open the full stepper calibration and assignment workspace."""
+        if getattr(self, 'stepper_dialog', None) is not None and self.stepper_dialog.winfo_exists():
+            self.stepper_dialog.deiconify()
+            self.stepper_dialog.lift()
+            return
+        self.stepper_dialog = tk.Toplevel(self.root)
+        self.stepper_dialog.title('Carousel Stepper Calibration and Assignments')
+        self.stepper_dialog.geometry('720x760')
+        self.stepper_dialog.configure(bg='#2b2b2b')
+        self.stepper_dialog.transient(self.root)
+        self.stepper_dialog.protocol('WM_DELETE_WINDOW', self.stepper_dialog.destroy)
+        self.build_stepper_panel(self.stepper_dialog)
+        if self.stepper_status:
+            self.update_stepper_status(self.stepper_status)
+
+    def build_stepper_panel(self, parent):
+        """Build the laptop controls for rotation, calibration, and assignments."""
+        panel = tk.LabelFrame(parent, text="Carousel Stepper / Bin Assignment",
+                              font=('Arial', 10, 'bold'), bg='#1e1e1e', fg='#ffffff')
+        panel.pack(fill=tk.X, pady=5)
+
+        self.stepper_status_var = tk.StringVar(value="Stepper: disconnected")
+        tk.Label(panel, textvariable=self.stepper_status_var, anchor='w',
+                 bg='#1e1e1e', fg='#4caf50').pack(fill=tk.X, padx=8, pady=(6, 2))
+
+        selector = tk.Frame(panel, bg='#1e1e1e')
+        selector.pack(fill=tk.X, padx=8, pady=3)
+        tk.Label(selector, text="Arm", bg='#1e1e1e', fg='#cccccc').pack(side=tk.LEFT)
+        self.cal_arm_var = tk.StringVar(value='1')
+        ttk.Combobox(selector, textvariable=self.cal_arm_var, values=[str(a) for a in ARM_NUMBERS],
+                     width=4, state='readonly').pack(side=tk.LEFT, padx=(4, 8))
+        tk.Label(selector, text="Bin", bg='#1e1e1e', fg='#cccccc').pack(side=tk.LEFT)
+        self.cal_bin_var = tk.StringVar(value='A')
+        ttk.Combobox(selector, textvariable=self.cal_bin_var, values=list(BIN_CLASSES),
+                     width=4, state='readonly').pack(side=tk.LEFT, padx=(4, 8))
+        tk.Button(selector, text="Go to Saved Position", command=self.rotate_selected_bin_to_arm,
+                  bg='#9c27b0', fg='white', width=18).pack(side=tk.LEFT, padx=2)
+        tk.Button(selector, text="Save Here", command=self.save_current_calibration,
+                  bg='#388e3c', fg='white', width=9).pack(side=tk.LEFT, padx=2)
+
+        jog_row = tk.Frame(panel, bg='#1e1e1e')
+        jog_row.pack(fill=tk.X, padx=8, pady=3)
+        tk.Label(jog_row, text="Fine jog", bg='#1e1e1e', fg='#cccccc').pack(side=tk.LEFT)
+        self.jog_steps_var = tk.StringVar(value='100')
+        tk.Entry(jog_row, textvariable=self.jog_steps_var, width=7,
+                 bg='#2b2b2b', fg='white', insertbackground='white').pack(side=tk.LEFT, padx=4)
+        tk.Button(jog_row, text="◀ CCW", command=lambda: self.jog_stepper(-1),
+                  bg='#455a64', fg='white', width=8).pack(side=tk.LEFT, padx=2)
+        tk.Button(jog_row, text="CW ▶", command=lambda: self.jog_stepper(1),
+                  bg='#455a64', fg='white', width=8).pack(side=tk.LEFT, padx=2)
+        tk.Button(jog_row, text="Set Home Ref", command=self.set_stepper_home,
+                  bg='#616161', fg='white', width=11).pack(side=tk.LEFT, padx=2)
+        tk.Button(jog_row, text="STOP", command=self.stop_stepper,
+                  bg='#d32f2f', fg='white', width=7).pack(side=tk.LEFT, padx=2)
+
+        tree_columns = ('arm',) + BIN_CLASSES
+        self.calibration_tree = ttk.Treeview(panel, columns=tree_columns, show='headings', height=4)
+        self.calibration_tree.heading('arm', text='Arm')
+        self.calibration_tree.column('arm', width=42, anchor='center')
+        for column in BIN_CLASSES:
+            self.calibration_tree.heading(column, text=f"Bin {column}")
+            self.calibration_tree.column(column, width=58, anchor='center')
+        self.calibration_tree.pack(fill=tk.X, padx=8, pady=(4, 6))
+
+        assignment = tk.LabelFrame(panel, text="Sort assignments", bg='#1e1e1e', fg='#cccccc')
+        assignment.pack(fill=tk.X, padx=6, pady=(0, 6))
+        assignment_row = tk.Frame(assignment, bg='#1e1e1e')
+        assignment_row.pack(fill=tk.X, padx=5, pady=4)
+        self.sort_arm_var = tk.StringVar(value='1')
+        self.sort_bin_var = tk.StringVar(value='A')
+        ttk.Combobox(assignment_row, textvariable=self.sort_arm_var, values=[str(a) for a in ARM_NUMBERS],
+                     width=4, state='readonly').pack(side=tk.LEFT)
+        ttk.Combobox(assignment_row, textvariable=self.sort_bin_var, values=list(BIN_CLASSES),
+                     width=4, state='readonly').pack(side=tk.LEFT, padx=4)
+        tk.Button(assignment_row, text="Add", command=self.add_sort_assignment,
+                  bg='#00897b', fg='white', width=7).pack(side=tk.LEFT, padx=2)
+        tk.Button(assignment_row, text="Remove", command=self.remove_sort_assignment,
+                  bg='#616161', fg='white', width=8).pack(side=tk.LEFT, padx=2)
+
+        self.assignment_list = tk.Listbox(assignment, height=3, bg='#2b2b2b', fg='#ffffff',
+                                          selectbackground='#4a90e2', highlightthickness=0)
+        self.assignment_list.pack(fill=tk.X, padx=5, pady=2)
+        action_row = tk.Frame(assignment, bg='#1e1e1e')
+        action_row.pack(fill=tk.X, padx=5, pady=(2, 5))
+        self.sort_run_btn = tk.Button(action_row, text="Run assignments", command=self.run_sort_assignments,
+                                      bg='#f57c00', fg='white')
+        self.sort_run_btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 2))
+        tk.Button(action_row, text="Clear", command=self.clear_sort_assignments,
+                  bg='#616161', fg='white', width=7).pack(side=tk.RIGHT)
+
+    def _stepper_command(self, action, params=None):
+        """Queue an immediate stepper command without the general UI cooldown."""
+        self.send_command(action, params or {}, bypass_cooldown=True)
+
+    def rotate_selected_bin_to_arm(self):
+        try:
+            self._stepper_command('stepper_return_bin', {
+                'bin': self.cal_bin_var.get(),
+                'arm': int(self.cal_arm_var.get()),
+            })
+        except ValueError as exc:
+            messagebox.showerror('Stepper', str(exc))
+
+    def save_current_calibration(self):
+        try:
+            self._stepper_command('stepper_calibrate', {
+                'bin': self.cal_bin_var.get(),
+                'arm': int(self.cal_arm_var.get()),
+            })
+        except ValueError as exc:
+            messagebox.showerror('Calibration', str(exc))
+
+    def jog_stepper(self, direction):
+        try:
+            steps = abs(int(self.jog_steps_var.get())) * (1 if direction >= 0 else -1)
+            self._stepper_command('stepper_jog', {'steps': steps})
+        except ValueError:
+            messagebox.showerror('Calibration', 'Jog steps must be an integer.')
+
+    def set_stepper_home(self):
+        self._stepper_command('stepper_home', {'arm': 1, 'bin': 'A'})
+
+    def stop_stepper(self):
+        self._stepper_command('stepper_stop')
+        self.log('Emergency stop sent to carousel.', 'WARNING')
+
+    def poll_stepper_status(self):
+        """Refresh carousel telemetry without blocking the Tk event loop."""
+        if self.connected:
+            self.refresh_stepper_status()
+        self.calibration_poll_id = self.root.after(1500, self.poll_stepper_status)
+
+    def refresh_stepper_status(self):
+        """Fetch carousel status once."""
+        if not self.connected:
+            return
+        def fetch():
+            try:
+                response = requests.get(
+                    f"http://{self.pi_ip.get()}:{self.pi_port}/stepper/status", timeout=2
+                )
+                if response.status_code == 200:
+                    self.root.after(0, lambda: self.update_stepper_status(response.json()))
+            except Exception:
+                pass
+        threading.Thread(target=fetch, daemon=True).start()
+
+    def update_stepper_status(self, status):
+        self.stepper_status = status or {}
+        mode = self.stepper_status.get('mode', 'unknown')
+        current_step = self.stepper_status.get('current_step', '?')
+        current_arm = self.stepper_status.get('current_arm', '?')
+        current_bin = self.stepper_status.get('current_bin', '?')
+        summary = f"Stepper: {mode} | {current_step} steps | Arm {current_arm} / Bin {current_bin}"
+        if hasattr(self, 'stepper_summary_var'):
+            self.stepper_summary_var.set(summary)
+        if not hasattr(self, 'stepper_status_var'):
+            return
+        self.stepper_status_var.set(summary)
+        positions = self.stepper_status.get('calibrated_positions', {})
+        for row in self.calibration_tree.get_children():
+            self.calibration_tree.delete(row)
+        for arm in ARM_NUMBERS:
+            values = positions.get(str(arm), positions.get(arm, {})) or {}
+            self.calibration_tree.insert('', 'end', iid=str(arm), text=f"Arm {arm}",
+                                         values=[arm] + [values.get(bin_code, '—') for bin_code in BIN_CLASSES])
+
+    def add_sort_assignment(self):
+        try:
+            assignment = {'arm': int(self.sort_arm_var.get()), 'bin': self.sort_bin_var.get()}
+        except ValueError:
+            return
+        self.sort_assignments.append(assignment)
+        self.assignment_list.insert(tk.END, f"Arm {assignment['arm']} → Bin {assignment['bin']}")
+
+    def remove_sort_assignment(self):
+        selected = self.assignment_list.curselection()
+        if not selected:
+            return
+        index = selected[0]
+        self.assignment_list.delete(index)
+        del self.sort_assignments[index]
+
+    def clear_sort_assignments(self):
+        self.sort_assignments.clear()
+        self.assignment_list.delete(0, tk.END)
+
+    def run_sort_assignments(self):
+        if self.sort_running or not self.sort_assignments:
+            return
+        if not self.connected:
+            messagebox.showwarning('Not Connected', 'Connect to the Raspberry Pi before running assignments.')
+            return
+        assignments = list(self.sort_assignments)
+        self.sort_running = True
+        self.sort_run_btn.config(state=tk.DISABLED, text='Running...')
+
+        def run():
+            try:
+                url = f"http://{self.pi_ip.get()}:{self.pi_port}/command"
+                response = requests.post(url, json={
+                    'action': 'auto_sort_assignments',
+                    'params': {'assignments': assignments},
+                }, timeout=120)
+                if response.status_code == 200:
+                    self.log(f"✓ Completed {len(assignments)} bin assignments.", 'SUCCESS')
+                    self.root.after(0, self.refresh_stepper_status)
+                else:
+                    self.log(f"✗ Assignment sequence failed: HTTP {response.status_code}", 'ERROR')
+            except Exception as exc:
+                self.log(f"✗ Assignment sequence error: {exc}", 'ERROR')
+            finally:
+                self.sort_running = False
+                self.root.after(0, lambda: self.sort_run_btn.config(state=tk.NORMAL, text='Run assignments'))
+
+        threading.Thread(target=run, daemon=True).start()
+
     def log(self, message, level='INFO'):
         """Add message to activity log"""
         timestamp = datetime.now().strftime('%H:%M:%S')
@@ -1732,6 +1974,7 @@ class LaptopClientGUI:
         self.status_text.config(text=f"Connected to {ip}:{self.pi_port}")
         
         self.log(f"✓ Connected to {ip}", 'SUCCESS')
+        self.refresh_stepper_status()
     
     def disconnect(self):
         """Disconnect from Raspberry Pi"""
@@ -1752,6 +1995,10 @@ class LaptopClientGUI:
         self.connect_btn.config(text="🔌 Connect", bg='#4a90e2')
         self.status_badge.config(text="● DISCONNECTED", fg='#ff4444')
         self.status_text.config(text="Disconnected")
+        if hasattr(self, 'stepper_summary_var'):
+            self.stepper_summary_var.set("Stepper: disconnected")
+        if hasattr(self, 'stepper_status_var'):
+            self.stepper_status_var.set("Stepper: disconnected")
         
         self.log("✓ Disconnected", 'SUCCESS')
         
@@ -2535,7 +2782,7 @@ class LaptopClientGUI:
         # Show the detailed result dialog
         self.show_classification_result(item['filepath'], result)
     
-    def send_command(self, action, params=None):
+    def send_command(self, action, params=None, bypass_cooldown=False):
         """Send command to Raspberry Pi with cooldown"""
         if not self.connected:
             self.log("✗ Not connected to Raspberry Pi", 'WARNING')
@@ -2545,13 +2792,14 @@ class LaptopClientGUI:
         # Check cooldown
         current_time = time.time()
         time_since_last = current_time - self.last_command_time
-        if time_since_last < COMMAND_COOLDOWN:
+        if not bypass_cooldown and time_since_last < COMMAND_COOLDOWN:
             remaining = COMMAND_COOLDOWN - time_since_last
             self.log(f"⏳ Cooldown active: {remaining:.1f}s remaining", 'WARNING')
             self.show_cooldown(remaining)
             return
         
-        self.last_command_time = current_time
+        if not bypass_cooldown:
+            self.last_command_time = current_time
         
         # Queue command for background processing
         self.command_queue.put({'action': action, 'params': params or {}})
@@ -3044,11 +3292,17 @@ class LaptopClientGUI:
                 data = response.json()
                 result_msg = data.get('result', 'OK')
                 self.log(f"✓ Response: {result_msg}", 'SUCCESS')
+                if isinstance(data.get('stepper'), dict):
+                    self.root.after(0, lambda: self.update_stepper_status(data['stepper']))
+                elif isinstance(result_msg, dict) and 'current_step' in result_msg:
+                    self.root.after(0, lambda: self.update_stepper_status(result_msg))
+                return data
             else:
                 self.log(f"✗ Command failed: HTTP {response.status_code}", 'ERROR')
         
         except Exception as e:
             self.log(f"✗ Command error: {str(e)}", 'ERROR')
+        return None
     
     def show_cooldown(self, remaining):
         """Show cooldown indicator"""
